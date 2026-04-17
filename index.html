@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ローカル ニュース要約ツール</title>
+
+    <!--
+      =========================================================
+      セキュリティ上のポイント（なぜ安全か）
+      ---------------------------------------------------------
+      - 外部CDNを一切読み込みません（<script src="https://..."> なし）
+      - 外部APIも叩きません（fetch 先は http://127.0.0.1:8000 のみ）
+      - すべてインラインCSS・Vanilla JSで完結しています
+      =========================================================
+    -->
+    <style>
+      :root {
+        --bg: #0f172a;
+        --panel: #1e293b;
+        --text: #e2e8f0;
+        --muted: #94a3b8;
+        --accent: #38bdf8;
+        --accent-hover: #0ea5e9;
+        --border: #334155;
+        --warn: #f59e0b;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-family:
+          -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Kaku Gothic ProN",
+          "Noto Sans JP", Meiryo, sans-serif;
+        line-height: 1.6;
+      }
+      header {
+        padding: 24px 16px;
+        border-bottom: 1px solid var(--border);
+        text-align: center;
+      }
+      header h1 {
+        margin: 0 0 6px 0;
+        font-size: 22px;
+      }
+      header p {
+        margin: 0;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      main {
+        max-width: 860px;
+        margin: 0 auto;
+        padding: 24px 16px 48px;
+      }
+      .controls {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+        margin-bottom: 20px;
+      }
+      button#fetchBtn {
+        background: var(--accent);
+        color: #0b1220;
+        border: none;
+        padding: 12px 20px;
+        font-size: 15px;
+        font-weight: 700;
+        border-radius: 8px;
+        cursor: pointer;
+        transition: background 0.15s ease;
+      }
+      button#fetchBtn:hover:not(:disabled) {
+        background: var(--accent-hover);
+      }
+      button#fetchBtn:disabled {
+        opacity: 0.6;
+        cursor: not-allowed;
+      }
+      .status {
+        color: var(--muted);
+        font-size: 13px;
+        min-height: 1em;
+      }
+      .status.fallback {
+        color: var(--warn);
+      }
+      .loading {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .spinner {
+        width: 14px;
+        height: 14px;
+        border: 2px solid var(--muted);
+        border-top-color: var(--accent);
+        border-radius: 50%;
+        animation: spin 0.8s linear infinite;
+      }
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      ul#newsList {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+        display: grid;
+        gap: 14px;
+      }
+      li.card {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 16px 18px;
+      }
+      li.card h2 {
+        margin: 0 0 8px 0;
+        font-size: 16px;
+        line-height: 1.4;
+      }
+      li.card p.summary {
+        margin: 0 0 10px 0;
+        font-size: 14px;
+        color: var(--text);
+      }
+      li.card a {
+        color: var(--accent);
+        font-size: 13px;
+        word-break: break-all;
+        text-decoration: none;
+      }
+      li.card a:hover {
+        text-decoration: underline;
+      }
+      footer {
+        text-align: center;
+        color: var(--muted);
+        font-size: 12px;
+        padding: 16px;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>ローカル ニュース要約ツール</h1>
+      <p>許可されたRSSのみ取得・Ollama（ローカルAI）で要約 / 外部API非使用</p>
+    </header>
+
+    <main>
+      <div class="controls">
+        <button id="fetchBtn" type="button">ニュースを取得</button>
+        <span id="status" class="status" aria-live="polite"></span>
+      </div>
+
+      <ul id="newsList"></ul>
+    </main>
+
+    <footer>すべての通信はローカル（127.0.0.1）内で完結します</footer>
+
+    <script>
+      // =========================================================
+      // フロントエンドのロジック（Vanilla JS）
+      // ---------------------------------------------------------
+      // - 唯一の通信先はローカルのFastAPI（http://127.0.0.1:8000/news）
+      // - 外部URLへの fetch や 外部スクリプトの読み込みは行いません
+      // =========================================================
+
+      // バックエンドのAPIエンドポイント（ローカル固定）
+      const API_URL = "http://127.0.0.1:8000/news";
+
+      const btn = document.getElementById("fetchBtn");
+      const statusEl = document.getElementById("status");
+      const listEl = document.getElementById("newsList");
+
+      /** ローディング表示ON/OFF */
+      function setLoading(isLoading) {
+        btn.disabled = isLoading;
+        if (isLoading) {
+          statusEl.className = "status";
+          statusEl.innerHTML =
+            '<span class="loading"><span class="spinner"></span>ニュース取得中…（ローカルAIで要約しています）</span>';
+        }
+      }
+
+      /** 文字列のHTMLエスケープ（XSS対策） */
+      function escapeHtml(str) {
+        return String(str == null ? "" : str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+
+      /** ニュース配列を画面に描画 */
+      function renderNews(items) {
+        listEl.innerHTML = "";
+        if (!items || items.length === 0) {
+          statusEl.textContent = "表示できるニュースがありません。";
+          return;
+        }
+
+        for (const item of items) {
+          const li = document.createElement("li");
+          li.className = "card";
+          li.innerHTML = `
+            <h2>${escapeHtml(item.title)}</h2>
+            <p class="summary">${escapeHtml(item.summary)}</p>
+            ${
+              item.url
+                ? `<a href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.url)}</a>`
+                : ""
+            }
+          `;
+          listEl.appendChild(li);
+        }
+      }
+
+      /** ダミーデータ（バックエンドにも到達できなかった場合の最終フォールバック） */
+      const CLIENT_SIDE_DUMMY = [
+        {
+          title: "【ダミー】バックエンドに接続できませんでした",
+          summary:
+            "FastAPIサーバー（python main.py）が起動しているかご確認ください。Ollamaも起動していることが前提です。",
+          url: "",
+        },
+      ];
+
+      async function fetchNews() {
+        setLoading(true);
+        try {
+          const res = await fetch(API_URL, { method: "GET" });
+          if (!res.ok) {
+            throw new Error("HTTP " + res.status);
+          }
+          const data = await res.json();
+
+          // 取得元の種別を表示（live: 通常 / fallback: ダミー）
+          if (data.source === "fallback") {
+            statusEl.className = "status fallback";
+            statusEl.textContent =
+              "RSS取得に失敗したためダミーデータを表示しています。";
+          } else {
+            statusEl.className = "status";
+            statusEl.textContent = "最新ニュースを表示しています。";
+          }
+
+          renderNews(data.items || []);
+        } catch (err) {
+          // サーバー自体にアクセスできない場合のフォールバック
+          console.error(err);
+          statusEl.className = "status fallback";
+          statusEl.textContent =
+            "バックエンドに接続できませんでした。ダミーデータを表示します。";
+          renderNews(CLIENT_SIDE_DUMMY);
+        } finally {
+          btn.disabled = false;
+        }
+      }
+
+      btn.addEventListener("click", fetchNews);
+    </script>
+  </body>
+</html>
